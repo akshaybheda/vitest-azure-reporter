@@ -40,6 +40,16 @@ or
 yarn add @akshaybheda/vitest-azure-reporter
 ```
 
+## Compatibility
+
+| Reporter | Vitest |
+|---|---|
+| 2.1.x | 4.1.1+ and 5.x |
+| 2.0.x | 4.x |
+| 1.x | 3.x |
+
+Vitest 5 requires Node.js 22.12+ and Vite 6.4+. Vitest 5 makes `vite` a peer dependency: npm, pnpm, Bun and Deno install it automatically, but with Yarn you need to add it yourself (`yarn add -D vite`).
+
 ## Migration from v1.x to v2.0
 
 **v2.0.0 is a breaking change that requires Vitest v4.0.0 or higher.**

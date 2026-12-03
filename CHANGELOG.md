@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.1.0] - Vitest 5 Support
+
+### Changed
+
+- Peer dependency widened from `vitest: ^4.1.1` to `vitest: ^4.1.1 || ^5.0.0`. The reporter uses only the `vitest/node` reporter API (`onInit`, `onTestModuleEnd`, `onTestRunEnd`, `TestCase.result()`, `TestCase.annotations()`), which Vitest 5 left unchanged, so no code changes were needed.
+- Development now builds and type-checks against Vitest 5.1.2; `vite` is a dev dependency because Vitest 5 made it a peer.
+- Publish workflow runs on Node.js 22.
+
+No configuration changes are required. Vitest 4 users can upgrade without changing anything.
+
 ## [2.0.0] - BREAKING CHANGE: Vitest 4.0 Support
 
 ### Changed
