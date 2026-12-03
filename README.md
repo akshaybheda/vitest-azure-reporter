@@ -251,7 +251,7 @@ Reporter options (\* - required):
 
 ### Required Options
 
-- \*`token` [string] - Azure DevOps Personal Access Token. You can find more information [here](https://docs.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate?view=azure-devops&tabs=Windows)
+- \*`token` [string] - An Azure DevOps Personal Access Token ([how to create one](https://docs.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate?view=azure-devops&tabs=Windows)), or in Azure Pipelines the job's `$(System.AccessToken)` (see [Using System.AccessToken](#using-systemaccesstoken-no-pat)).
 - \*`orgUrl` [string] - Full URL for your organization space. Example: `https://dev.azure.com/your-organization-name`
 
   > **Note:** Some APIs (e.g. ProfileApi) can't be hit at the org level and need to be hit at the deployment level, so URL should be structured like `https://vssps.dev.azure.com/{yourorgname}`
@@ -262,8 +262,15 @@ Reporter options (\* - required):
 ### Optional Configuration
 
 - `environment` [string] - Environment name that will be used as prefix for all test runs. Default: `undefined`. Example: `'Development'`, `'QA'`, `'Production'`
+- `authType` [`'auto'` | `'pat'` | `'bearer'`] - How `token` is sent. `'pat'` uses Basic auth for a Personal Access Token; `'bearer'` sends an OAuth/Entra access token such as `$(System.AccessToken)`. `'auto'` picks `'bearer'` when the token is a JWT (which `System.AccessToken` is) and `'pat'` otherwise. Default: `'auto'`
 - `logging` [boolean] - Enable debug logging from reporter. Default: `false`
 - `isDisabled` [boolean] - Disable reporter entirely. Default: `false`
+
+### Failure handling
+
+Reporting problems never fail your test run. If the configuration is incomplete, the token is invalid or expired (HTTP 401), or an Azure DevOps call fails, the reporter prints one warning, stops talking to Azure DevOps for the rest of the run, and lets Vitest finish normally. In Azure Pipelines (`TF_BUILD=True`) the warning is also raised with `##vso[task.logissue type=warning]`, so it shows on the run summary. If publishing fails after the test run was created, the reporter marks that run `Aborted` instead of leaving it in progress.
+
+Large runs are handled in batches: test points are fetched at most 190 test case ids per query and paged until Azure DevOps returns no more, and results are published 100 per request.
 - `testRunTitle` [string] - Title of test run used to create new test run. Default: `'Vitest Test Run'`
 - `testRunConfig` [object] - Extra data to pass when creating Test Run. See [Azure DevOps REST API documentation](https://learn.microsoft.com/en-us/rest/api/azure/devops/test/runs/create?view=azure-devops-rest-7.1&tabs=HTTP#request-body) for more information. Default: `{}`
 
@@ -376,6 +383,26 @@ Reporter options (\* - required):
     CI: 'true'
 ```
 
+### Using System.AccessToken (no PAT)
+
+In Azure Pipelines you can use the job's own token instead of a Personal Access Token, so there is nothing to rotate. Map it into the step's environment (it is not exposed to scripts automatically):
+
+```yaml
+- script: pnpm test
+  displayName: 'Run tests with Azure DevOps integration'
+  env:
+    AZURE_TOKEN: $(System.AccessToken)
+```
+
+Keep passing `token: process.env.AZURE_TOKEN` in the reporter options; with the default `authType: 'auto'` the reporter detects the JWT and sends it as a bearer token.
+
+The token acts as the pipeline's build service identity (`<Project> Build Service (<org>)`, or `Project Collection Build Service (<org>)` if the job authorization scope is the collection). That identity needs:
+
+- **Test Plans**: "View test runs" and "Create test runs" on the project (to create runs and publish results).
+- **Work items**: "View work items in this node" and "Edit work items in this node" on the test cases' area path, only if you want the reporter to mark test cases as Automated. Without it, results still publish and the reporter warns about the automation fields.
+
+If the test plan lives in another project, also turn off **Limit job authorization scope to current project** in the project's pipeline settings, or the token gets a 401/403 there.
+
 ### Local Development Setup
 
 Create a `.env` file in your project root:
@@ -430,8 +457,8 @@ export default defineConfig({
    - Check that `configurationIds` are correctly set in `testRunConfig`
    - Verify your Azure DevOps token has sufficient permissions
 
-2. **Authentication errors**
-   - Verify your Azure DevOps Personal Access Token is valid
+2. **Authentication errors** (warning: "the token is invalid or has expired (HTTP 401)")
+   - Verify your Azure DevOps Personal Access Token is valid and not expired, or switch to `$(System.AccessToken)` in pipelines
    - Ensure the token has "Test Plans (read & write)" permissions
    - Check that `orgUrl` and `projectName` are correct
 

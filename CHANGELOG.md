@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.2.0] - Resilient reporting and System.AccessToken
+
+### Added
+
+- `authType` option (`'auto'` | `'pat'` | `'bearer'`, default `'auto'`). Azure Pipelines' `$(System.AccessToken)` now works as `token`: it is detected as a JWT and sent as a bearer token.
+- Reporting failures show as an Azure Pipelines warning (`##vso[task.logissue type=warning]`) when running under `TF_BUILD`.
+
+### Fixed
+
+- Runs with more than ~200 test case IDs lost results: the test points query returned only its first page. Points are now paged until Azure DevOps returns no more, and results are published 100 per request.
+- An invalid or expired token no longer aborts the Vitest run with an unhandled rejection. The Azure DevOps clients are created lazily, and any reporting failure (bad config, HTTP 401, API errors) prints one warning and disables reporting for the rest of the run; tests are unaffected.
+- A missing or invalid option (`token`, `orgUrl`, `projectName`, `planId`) now disables reporting with a warning instead of throwing from the constructor.
+- If publishing fails after the test run was created, the run is marked `Aborted` instead of being left in progress.
+
 ## [2.1.0] - Vitest 5 Support
 
 ### Changed
