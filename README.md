@@ -458,6 +458,14 @@ Or set the environment variable:
 AZURE_VITEST_DEBUG=1 npm test
 ```
 
+## Publishing
+
+The publish workflow uses npm trusted publishing. Before running it, configure a
+GitHub Actions trusted publisher in the npm package settings with owner
+`akshaybheda`, repository `vitest-azure-reporter`, and workflow filename
+`publish.yml`. Leave the environment name blank and allow `npm publish`.
+See [npm's trusted publishing documentation](https://docs.npmjs.com/trusted-publishers/).
+
 ## Credits
 
 This project is forked from and heavily inspired by [playwright-azure-reporter](https://github.com/alexneo2003/playwright-azure-reporter) by alexneo2003. The original repository provided an excellent foundation for Azure DevOps integration with test frameworks. This fork has been adapted and migrated to support Vitest instead of Playwright, with additional features and optimizations for the Vitest ecosystem.
