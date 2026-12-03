@@ -1,12 +1,30 @@
-import { WebApi, getPersonalAccessTokenHandler } from 'azure-devops-node-api/WebApi.js';
+import { WebApi, getBearerHandler, getPersonalAccessTokenHandler } from 'azure-devops-node-api/WebApi.js';
 import type { IRequestOptions } from 'azure-devops-node-api/interfaces/common/VsoBaseInterfaces.js';
 import type * as TestInterfaces from 'azure-devops-node-api/interfaces/TestInterfaces.js';
 import type * as Test from 'azure-devops-node-api/TestApi.js';
 import type { Reporter, TestCase, TestCollection, TestModule } from 'vitest/node';
 import Logger from './logger.js';
 import { IWorkItemTrackingApi } from "azure-devops-node-api/WorkItemTrackingApi";
+/**
+ * How the token is sent to Azure DevOps.
+ * - `pat`: a Personal Access Token (Basic auth).
+ * - `bearer`: an OAuth/Entra access token, such as the pipeline's `$(System.AccessToken)`.
+ * - `auto` (default): `bearer` when the token is a JWT, which `System.AccessToken` is, otherwise `pat`.
+ */
+export type AzureAuthType = 'auto' | 'pat' | 'bearer';
+
+// Azure DevOps accepts at most 200 test case ids per points query; stay below it.
+const MAX_TEST_CASE_IDS_PER_QUERY = 190;
+// Page size for points queries. The server may return fewer per page, so pages are read until one comes back empty.
+const POINTS_PAGE_SIZE = 200;
+// Upper bound on pages per batch, so a server that ignores $skip cannot cause an endless loop.
+const MAX_POINTS_PAGES = 500;
+// Results are published in chunks to stay well under the request size limit.
+const RESULTS_PER_REQUEST = 100;
+
 export interface AzureReporterOptions {
   token: string;
+  authType?: AzureAuthType;
   planId: number;
   orgUrl: string;
   projectName: string;
@@ -34,9 +52,12 @@ interface TestResult {
 
 class AzureDevOpsReporter implements Reporter {
   private readonly logger: Logger;
-  private testApi!: Promise<Test.ITestApi>;
-  private workItemApi!: Promise<IWorkItemTrackingApi>;
-  private readonly azureConnection!: WebApi;
+  // Created on first use and always awaited right away, so a bad token can never surface as an unhandled rejection.
+  private testApiPromise?: Promise<Test.ITestApi>;
+  private workItemApiPromise?: Promise<IWorkItemTrackingApi>;
+  private azureConnection?: WebApi;
+  // Set once Azure DevOps reporting has failed (bad config, invalid/expired token, API error). Tests keep running.
+  private reportingFailed = false;
   private readonly azureOptions: Required<AzureReporterOptions>;
   private readonly pendingResults: TestResult[] = [];
   private testRunId?: number;
@@ -69,6 +90,7 @@ class AzureDevOpsReporter implements Reporter {
       logging: false,
       testPointMapper: defaultTestPointMapper,
       isDisabled: false,
+      authType: 'auto',
       ...options
     } as Required<AzureReporterOptions>;
 
@@ -81,22 +103,22 @@ class AzureDevOpsReporter implements Reporter {
       return;
     }
 
-    // Validate required configuration options
-    this.validateConfig();
+    // A configuration problem disables reporting with a warning instead of failing the test run.
+    try {
+      this.validateConfig();
+    } catch (error: any) {
+      this.disableReporting(error.message);
+      return;
+    }
 
-    // Initialize Azure DevOps connection
     this.azureConnection = new WebApi(
       this.azureOptions.orgUrl,
-      getPersonalAccessTokenHandler(this.azureOptions.token),
+      this.createAuthHandler(),
       {
         allowRetries: true,
         maxRetries: 5
       } as IRequestOptions
     );
-
-    // Initialize test API
-    this.testApi = this.azureConnection.getTestApi();
-    this.workItemApi = this.azureConnection.getWorkItemTrackingApi();
   }
 
   private validateConfig(): void {
@@ -104,26 +126,73 @@ class AzureDevOpsReporter implements Reporter {
 
     for (const field of requiredFields) {
       if (!this.azureOptions[field]) {
-        const errorMessage = `'${field}' is not set. Reporting is disabled.`;
-        this.logger.warn(errorMessage);
-        throw new Error(errorMessage);
+        throw new Error(`'${field}' is not set`);
       }
     }
 
-    // Validate orgUrl format
     try {
       new URL(this.azureOptions.orgUrl);
     } catch {
-      const errorMessage = `'orgUrl' must be a valid URL. Reporting is disabled.`;
-      this.logger.warn(errorMessage);
-      throw new Error(errorMessage);
+      throw new Error(`'orgUrl' must be a valid URL`);
     }
 
-    // Validate planId is a positive number
     if (typeof this.azureOptions.planId !== 'number' || this.azureOptions.planId <= 0) {
-      const errorMessage = `'planId' must be a positive number. Reporting is disabled.`;
-      this.logger.warn(errorMessage);
-      throw new Error(errorMessage);
+      throw new Error(`'planId' must be a positive number`);
+    }
+
+    if (!['auto', 'pat', 'bearer'].includes(this.azureOptions.authType)) {
+      throw new Error(`'authType' must be 'auto', 'pat' or 'bearer'`);
+    }
+  }
+
+  private createAuthHandler() {
+    const { token, authType } = this.azureOptions;
+    // System.AccessToken and other Entra/OAuth access tokens are JWTs; PATs are not.
+    const isJwt = /^eyJ[\w-]*\.[\w-]+\.[\w-]*$/.test(token);
+    const useBearer = authType === 'bearer' || (authType === 'auto' && isJwt);
+    this.logger.debug(`Authenticating to Azure DevOps with a ${useBearer ? 'bearer token' : 'personal access token'}`);
+    return useBearer ? getBearerHandler(token) : getPersonalAccessTokenHandler(token);
+  }
+
+  private isActive(): boolean {
+    return !this.azureOptions.isDisabled && !this.reportingFailed && this.azureConnection !== undefined;
+  }
+
+  private getTestApi(): Promise<Test.ITestApi> {
+    this.testApiPromise ??= this.azureConnection!.getTestApi();
+    return this.testApiPromise;
+  }
+
+  private getWorkItemApi(): Promise<IWorkItemTrackingApi> {
+    this.workItemApiPromise ??= this.azureConnection!.getWorkItemTrackingApi();
+    return this.workItemApiPromise;
+  }
+
+  private describeError(error: any): string {
+    const status = error?.statusCode ?? error?.status;
+    if (status === 401) {
+      return 'the token is invalid or has expired (HTTP 401)';
+    }
+    if (status === 403) {
+      return 'the token is not allowed to do this (HTTP 403); check its scopes or the build service permissions';
+    }
+    // Azure DevOps puts its JSON error body in the message; keep just the readable part.
+    const message = String(error?.message ?? error);
+    const match = /"message":"([^"]+)"/.exec(message);
+    return match ? match[1] : message;
+  }
+
+  /** Stops all further Azure DevOps calls for this run and warns once. The test run itself is not affected. */
+  private disableReporting(reason: string): void {
+    if (this.reportingFailed) {
+      return;
+    }
+    this.reportingFailed = true;
+    const message = `Azure DevOps reporting is disabled for this run: ${reason}. Tests are not affected, but results will not be published.`;
+    this.logger.warn(message);
+    if (process.env.TF_BUILD === 'True') {
+      // Show it as a warning on the Azure Pipelines run summary.
+      console.log(`##vso[task.logissue type=warning]${message}`);
     }
   }
 
@@ -147,20 +216,25 @@ class AzureDevOpsReporter implements Reporter {
 
     const testcaseIds = [...new Set(testCases.map(id => parseInt(id, 10)).filter(id => !isNaN(id)))];
 
-    const api = await this.testApi;
+    const api = await this.getTestApi();
 
-    // Azure DevOps allows a maximum of 200 test case ids per points query
-    const MAX_TEST_CASE_IDS_PER_QUERY = 190;
     for (let i = 0; i < testcaseIds.length; i += MAX_TEST_CASE_IDS_PER_QUERY) {
       const batch = testcaseIds.slice(i, i + MAX_TEST_CASE_IDS_PER_QUERY);
       const pointsQuery: TestInterfaces.TestPointsQuery = {
         pointsFilter: { testcaseIds: batch },
       };
 
-      const points = await api.getPointsByQuery(pointsQuery, this.azureOptions.projectName);
+      // The query returns points for every plan and configuration of these test cases, one page at a time.
+      // Without paging only the first page came back, so test cases past it lost their points.
+      let skip = 0;
+      for (let page = 0; page < MAX_POINTS_PAGES; page++) {
+        const response = await api.getPointsByQuery(pointsQuery, this.azureOptions.projectName, skip, POINTS_PAGE_SIZE);
+        const points = response?.points ?? [];
+        if (points.length === 0) {
+          break;
+        }
 
-      if (points?.points) {
-        for (const point of points.points) {
+        for (const point of points) {
           if (point.testCase?.id) {
             const testCaseId = point.testCase.id;
             if (!result.has(testCaseId)) {
@@ -169,6 +243,7 @@ class AzureDevOpsReporter implements Reporter {
             result.get(testCaseId)!.push(point);
           }
         }
+        skip += points.length;
       }
     }
 
@@ -222,7 +297,7 @@ class AzureDevOpsReporter implements Reporter {
     }
 
     const runTitle = `${this.azureOptions.environment ? `[${this.azureOptions.environment}] ` : ''}${this.azureOptions.testRunTitle}`;
-    const api = await this.testApi;
+    const api = await this.getTestApi();
     const runModel: TestInterfaces.RunCreateModel = {
       name: runTitle,
       automated: true,
@@ -245,12 +320,12 @@ class AzureDevOpsReporter implements Reporter {
   }
 
   private async updateAutomationProperties(testCase: TestCase, caseIds: string[]): Promise<void> {
-    if (this.azureOptions.isDisabled || caseIds.length === 0) {
+    if (!this.isActive() || caseIds.length === 0) {
       return;
     }
 
     try {
-      const workItemApi = await this.workItemApi;
+      const workItemApi = await this.getWorkItemApi();
 
       // Process each test case ID
       for (const caseId of caseIds) {
@@ -289,13 +364,24 @@ class AzureDevOpsReporter implements Reporter {
         }
       }
     } catch (error: any) {
-      this.logger.error(`Error updating automation properties for test case IDs ${caseIds.join(', ')}: ${error.message}`);
+      // 401 means the token itself is bad, so stop. Anything else (including a 403 for a token that can't edit
+      // work items) is not fatal: results can still be published without the automation fields.
+      if ((error?.statusCode ?? error?.status) === 401) {
+        this.disableReporting(this.describeError(error));
+        return;
+      }
+      this.logger.warn(`Could not update automation properties for test case ${caseIds.join(', ')}: ${this.describeError(error)}`);
     }
   }
 
   async onTestRunEnd(testModules: ReadonlyArray<TestModule>, unhandledErrors: ReadonlyArray<any>, reason: 'passed' | 'failed' | 'interrupted') {
     if (this.azureOptions.isDisabled) {
       this.logger.info('Azure DevOps Reporter is disabled. Skipping test result publishing.');
+      return;
+    }
+
+    if (!this.isActive()) {
+      // disableReporting() has already warned.
       return;
     }
 
@@ -314,7 +400,24 @@ class AzureDevOpsReporter implements Reporter {
       return;
     }
 
-    const api = await this.testApi;
+    try {
+      await this.publishResults(this.testRunId);
+    } catch (error: any) {
+      this.disableReporting(`could not publish results to test run ${this.testRunId}: ${this.describeError(error)}`);
+      // Best effort: don't leave the run "In progress" in Azure DevOps.
+      try {
+        const api = await this.getTestApi();
+        await api.updateTestRun({ state: 'Aborted' }, this.azureOptions.projectName, this.testRunId);
+      } catch {
+        // Already warned above.
+      }
+    } finally {
+      await this.close();
+    }
+  }
+
+  private async publishResults(testRunId: number): Promise<void> {
+    const api = await this.getTestApi();
 
     // Group results by case ID
     const resultsByCase = new Map<string, TestResult[]>();
@@ -400,24 +503,22 @@ class AzureDevOpsReporter implements Reporter {
       }
     }
 
-    // Publish results
-    await api.addTestResultsToTestRun(testResults, this.azureOptions.projectName, this.testRunId!);
+    // Publish in chunks: a single request with hundreds of results can exceed Azure DevOps' request limits.
+    for (let i = 0; i < testResults.length; i += RESULTS_PER_REQUEST) {
+      await api.addTestResultsToTestRun(testResults.slice(i, i + RESULTS_PER_REQUEST), this.azureOptions.projectName, testRunId);
+    }
     this.logger.info(`Published ${testResults.length} test results`);
 
-    // Complete the test run
     await api.updateTestRun(
       { state: 'Completed' },
       this.azureOptions.projectName,
-      this.testRunId!
+      testRunId
     );
-    this.logger.info(`Completed test run ${this.testRunId}`);
-
-    // Ensure cleanup after reporting
-    await this.close();
+    this.logger.info(`Completed test run ${testRunId}`);
   }
 
   async onTestModuleEnd(testModule: TestModule): Promise<void> {
-    if (this.azureOptions.isDisabled) {
+    if (!this.isActive()) {
       return;
     }
 
@@ -440,8 +541,16 @@ class AzureDevOpsReporter implements Reporter {
       // Mark that we found annotated tests
       this.hasAnnotatedTests = true;
 
-      // Ensure test run is created now that we know we have annotated tests
-      await this.ensureTestRunCreated();
+      // Ensure test run is created now that we know we have annotated tests.
+      // A failure here (e.g. an expired token) must not fail the Vitest run, so it becomes a warning.
+      try {
+        await this.ensureTestRunCreated();
+      } catch (error: any) {
+        this.disableReporting(`could not create the test run: ${this.describeError(error)}`);
+      }
+      if (!this.isActive()) {
+        return;
+      }
 
       // Get duration from the test task if available
       const duration = (testCase as any).task?.result?.duration || 0;
